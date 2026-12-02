@@ -646,14 +646,16 @@ def _generate_response(prompt: str, app_config=None) -> str:
         runtime_app_config.get("llm_provider", DEFAULT_LLM_PROVIDER_ID)
     ).lower()
 
-    # Determine whether user configured their own key or wants managed credits
+    # Determine whether user wants managed Bang API Credits or their own personal BYOK key
     user_api_key = str(runtime_app_config.get(f"{llm_provider}_api_key", "")).strip()
-    explicit_credits = bool(config.bangai_credits.get("use_bang_llm_credits", False))
-
-    # If user has no personal key configured for this provider, automatically fallback to managed Bang API Credits pool
-    use_bang_credits = explicit_credits or (not user_api_key)
+    use_bang_credits = bool(config.bangai_credits.get("use_bang_llm_credits", False))
 
     if not use_bang_credits:
+        if not user_api_key:
+            raise ValueError(
+                f"Personal {llm_provider.upper()} API key is required in BYOK mode. "
+                f"Enter your key in Settings -> Script & LLM or switch to Bang API Credits."
+            )
         try:
             return _execute_llm_request_inner(prompt, runtime_app_config)
         except Exception as e:

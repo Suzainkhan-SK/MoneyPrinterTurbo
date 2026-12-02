@@ -207,18 +207,19 @@ def get_api_key(cfg_key: str):
         logger.info(f"[Material] Utilizing environment variable {env_name} for '{provider_name}'")
         return env_val
 
-    # 4. Fallback: Check KeyRotator pool even if user toggle was unselected
-    key_rotator.ensure_fresh_keys(15.0)
-    rot_key, rot_label = key_rotator.get_key("stock_footage", provider=provider_name)
-    if not rot_key:
-        rot_key, rot_label = key_rotator.get_key(provider_name)
-    if rot_key:
-        logger.info(f"[Material] Utilizing KeyRotator fallback key ({rot_label}) for '{provider_name}'")
-        return rot_key
+    # 4. Managed Bang API Credits KeyRotator pool (ONLY when explicitly enabled)
+    if config.bangai_credits.get("use_bang_material_credits", False):
+        key_rotator.ensure_fresh_keys(15.0)
+        rot_key, rot_label = key_rotator.get_key("stock_footage", provider=provider_name)
+        if not rot_key:
+            rot_key, rot_label = key_rotator.get_key(provider_name)
+        if rot_key:
+            logger.info(f"[Material] Utilizing KeyRotator key ({rot_label}) for '{provider_name}'")
+            return rot_key
 
     raise ValueError(
         f"\n\n##### {cfg_key} is not set #####\n\n"
-        f"Please add a {provider_name.capitalize()} key in the Admin Panel Key Vault or enter your personal key in Settings.\n"
+        f"Enter your personal {provider_name.capitalize()} key in Settings (BYOK) or enable Bang API Credits.\n"
     )
 
 

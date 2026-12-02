@@ -1587,7 +1587,16 @@ if not is_embedded:
     )
 
     import urllib.parse
-    theme_toggle_url = f"?token={urllib.parse.quote(query_token)}&theme={toggle_theme_target}"
+    toggle_params = {"theme": toggle_theme_target}
+    if query_token:
+        toggle_params["token"] = query_token
+    if query_user_id:
+        toggle_params["user_id"] = query_user_id
+    if query_email:
+        toggle_params["email"] = query_email
+    if query_embedded in ("1", "true"):
+        toggle_params["embedded"] = query_embedded
+    theme_toggle_url = "?" + urllib.parse.urlencode(toggle_params)
 
     is_light = query_theme == "light"
     nav_bg = "rgba(255, 254, 251, 0.96)" if is_light else "rgba(26, 19, 19, 0.94)"
@@ -6245,7 +6254,7 @@ def _collect_current_ui_applied_settings():
         "voice_speed": voice_rate,
         "voice_rate": voice_rate,
         "llm_provider": st.session_state.get("llm_provider_select") or saved_params.get("llm_provider") or config.app.get("llm_provider", "gemini"),
-        "llm_model": st.session_state.get("llm_model_select") or saved_params.get("llm_model") or config.app.get("gemini_model", "gemini-3.5-flash"),
+        "llm_model": st.session_state.get("llm_model_select") or saved_params.get("llm_model") or config.app.get("gemini_model", "gemini-2.5-flash"),
         "paragraph_number": int(st.session_state.get("paragraph_number_slider") or saved_params.get("paragraph_number") or config.app.get("paragraph_number", 2)),
         "subtitle_preset": st.session_state.get("subtitle_preset_select") or saved_params.get("subtitle_preset") or "mrbeast-viral",
         "font_name": st.session_state.get("font_name_select") or saved_params.get("font_name") or config.app.get("font_name", ""),
@@ -11814,7 +11823,7 @@ def _render_generation_controls(
             has_user_key = bool(config.app.get("pexels_api_keys", ""))
             has_env_key = bool(os.getenv("PEXELS_API_KEY", "").strip() or os.getenv("PEXELS_API_KEYS", "").strip())
             has_rot_key = key_rotator.has_keys("pexels") or bool(key_rotator.get_key("stock_footage", provider="pexels")[0])
-            if not (has_user_key or has_env_key or (use_bang_material and has_rot_key) or has_rot_key):
+            if not (has_user_key or has_env_key or (use_bang_material and has_rot_key)):
                 _remove_active_generation_task(task_id)
                 st.error(tr("Please Enter the Pexels API Key"))
                 st.stop()
@@ -11823,7 +11832,7 @@ def _render_generation_controls(
             has_user_key = bool(config.app.get("pixabay_api_keys", ""))
             has_env_key = bool(os.getenv("PIXABAY_API_KEY", "").strip() or os.getenv("PIXABAY_API_KEYS", "").strip())
             has_rot_key = key_rotator.has_keys("pixabay") or bool(key_rotator.get_key("stock_footage", provider="pixabay")[0])
-            if not (has_user_key or has_env_key or (use_bang_material and has_rot_key) or has_rot_key):
+            if not (has_user_key or has_env_key or (use_bang_material and has_rot_key)):
                 _remove_active_generation_task(task_id)
                 st.error(tr("Please Enter the Pixabay API Key"))
                 st.stop()
@@ -11832,7 +11841,7 @@ def _render_generation_controls(
             has_user_key = bool(config.app.get("coverr_api_keys", ""))
             has_env_key = bool(os.getenv("COVERR_API_KEY", "").strip() or os.getenv("COVERR_API_KEYS", "").strip())
             has_rot_key = key_rotator.has_keys("coverr") or bool(key_rotator.get_key("stock_footage", provider="coverr")[0])
-            if not (has_user_key or has_env_key or (use_bang_material and has_rot_key) or has_rot_key):
+            if not (has_user_key or has_env_key or (use_bang_material and has_rot_key)):
                 _remove_active_generation_task(task_id)
                 st.error(tr("Please Enter the Coverr API Key"))
                 st.stop()
@@ -11971,7 +11980,7 @@ def _render_generation_controls(
         ):
             has_user_el = bool(elevenlabs_music_service.is_enabled())
             has_rot_el = key_rotator.has_keys("elevenlabs") or bool(key_rotator.get_key("voice_tts", provider="elevenlabs")[0])
-            if not (has_user_el or (use_bang_voice and has_rot_el) or has_rot_el):
+            if not (has_user_el or (use_bang_voice and has_rot_el)):
                 _remove_active_generation_task(task_id)
                 st.error(tr("ElevenLabs API Key Required"))
                 st.stop()
@@ -11982,7 +11991,7 @@ def _render_generation_controls(
         ):
             has_user_j2v = bool(config.json2video.get("api_key", "").strip() or os.getenv("JSON2VIDEO_API_KEY", "").strip())
             has_rot_j2v = key_rotator.has_keys("json2video") or bool(key_rotator.get_key("json2video")[0])
-            if not (has_user_j2v or ((use_bang_j2v or use_bang_voice) and has_rot_j2v) or has_rot_j2v):
+            if not (has_user_j2v or ((use_bang_j2v or use_bang_voice) and has_rot_j2v)):
                 _remove_active_generation_task(task_id)
                 st.error("json2video API Key is required when using json2video (ElevenLabs Premium) voice.")
                 st.stop()
@@ -12116,6 +12125,59 @@ def _render_generation_controls(
             )
 
         try:
+            # Enforce BangAI plan tier, maxParagraphs, BYOK quota, and credits for interactive renders
+            auth_tok = str(st.session_state.get("bangai_token") or "").strip()
+            auth_uid = str((auth_user or {}).get("userId") or st.session_state.get("bangai_user_id") or "").strip()
+            auth_email = str((auth_user or {}).get("email") or st.session_state.get("bangai_email") or "").strip()
+            if auth_tok or (auth_uid and auth_uid not in ("guest", "default_user")):
+                try:
+                    import requests as _bang_req
+                    is_bang_mode = any([
+                        bool(config.bangai_credits.get("use_bang_llm_credits", False)),
+                        bool(config.bangai_credits.get("use_bang_j2v_credits", False)),
+                        bool(config.bangai_credits.get("use_bang_material_credits", False)),
+                        bool(config.bangai_credits.get("use_bang_voice_credits", False)),
+                    ])
+                    authz_payload = {
+                        "action": "authorize-interactive",
+                        "taskId": task_id,
+                        "userId": auth_uid,
+                        "email": auth_email,
+                        "creditMode": "bang_credits" if is_bang_mode else "byok",
+                        "topic": params.video_subject or (params.video_script or "")[:120],
+                        "settings": {
+                            "paragraph_number": int(getattr(params, "paragraph_number", 2) or 2),
+                            "voice_name": str(getattr(params, "voice_name", "") or ""),
+                        },
+                    }
+                    authz_raw = json.dumps(authz_payload)
+                    authz_headers = {"Content-Type": "application/json"}
+                    authz_headers.update(
+                        youtube_oauth.youtube_oauth_service._build_hmac_headers(authz_raw)
+                    )
+                    if auth_tok:
+                        authz_headers["Authorization"] = f"Bearer {auth_tok}"
+                    authz_res = _bang_req.post(
+                        "https://bangai.netlify.app/.netlify/functions/stock-studio-automation",
+                        data=authz_raw,
+                        headers=authz_headers,
+                        timeout=8,
+                    )
+                    if not authz_res.ok:
+                        err_info = {}
+                        try:
+                            err_info = authz_res.json()
+                        except Exception:
+                            pass
+                        err_msg = err_info.get("message") or err_info.get("error") or f"Billing check failed ({authz_res.status_code})"
+                        _remove_active_generation_task(task_id)
+                        st.error(f"⚡ {err_msg}")
+                        st.stop()
+                except Exception as authz_exc:
+                    if type(authz_exc).__name__ in ("StopException", "RerunException"):
+                        raise
+                    logger.warning(f"[BangAI] Interactive billing pre-flight warning: {authz_exc}")
+
             st.toast(tr("Generating Video"))
             logger.info(tr("Start Generating Video"))
             params.user_id = current_uid

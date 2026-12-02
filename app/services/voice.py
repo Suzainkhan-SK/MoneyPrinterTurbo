@@ -2326,15 +2326,17 @@ def _submit_and_poll_json2video_movie(
 
     use_bang_j2v = bool(config.bangai_credits.get("use_bang_j2v_credits", False)) or bool(config.bangai_credits.get("use_bang_voice_credits", False))
     from app.services.key_rotator import key_rotator
-    key_rotator.ensure_fresh_keys(15.0)
-    pool_keys = key_rotator.get_all_keys("json2video") or key_rotator.get_keys("json2video")
-    max_j2v_attempts = max(len(pool_keys), 5) if (use_bang_j2v or len(pool_keys) > 0) else 1
+    pool_keys = []
+    if use_bang_j2v:
+        key_rotator.ensure_fresh_keys(15.0)
+        pool_keys = key_rotator.get_all_keys("json2video") or key_rotator.get_keys("json2video")
+    max_j2v_attempts = max(len(pool_keys), 5) if use_bang_j2v else 1
 
     last_error = None
     for attempt in range(max_j2v_attempts):
         clean_primary_key = ""
         rot_label = ""
-        if use_bang_j2v or len(pool_keys) > 0:
+        if use_bang_j2v:
             try:
                 rot_key, rot_label = key_rotator.get_key("json2video")
                 if rot_key:
@@ -2343,7 +2345,7 @@ def _submit_and_poll_json2video_movie(
             except Exception:
                 pass
 
-        if not clean_primary_key:
+        if not clean_primary_key and not use_bang_j2v:
             clean_primary_key = str(api_key or config.json2video.get("api_key", "") or "").strip()
 
         if not clean_primary_key:

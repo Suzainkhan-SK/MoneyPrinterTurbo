@@ -13,6 +13,9 @@ Features:
 import os
 import re
 import json
+import time
+import hmac
+import hashlib
 import base64
 import glob
 import requests
@@ -33,6 +36,25 @@ class YouTubeOAuthService:
         self._cached_user_id = ""
         self._cached_token = ""
         self._cached_email = ""
+
+    @staticmethod
+    def _build_hmac_headers(payload_str: str = "") -> Dict[str, str]:
+        """Sign internal Modal -> BangAI Netlify requests using shared HMAC-SHA256 secret."""
+        ts = str(int(time.time()))
+        secret = (
+            os.getenv("BANGAI_MODAL_HMAC_SECRET")
+            or os.getenv("MODAL_HMAC_SECRET")
+            or "bangai-modal-hmac-prod-9a8b7c6d5e4f3a2b1c0"
+        )
+        sig = hmac.new(
+            secret.encode("utf-8"),
+            f"{ts}.{payload_str}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return {
+            "x-bangai-timestamp": ts,
+            "x-bangai-signature": sig,
+        }
 
     @staticmethod
     def decode_jwt_unverified(token_str: str) -> Dict[str, Any]:
@@ -279,7 +301,7 @@ class YouTubeOAuthService:
             return []
 
         url = f"{BANGAI_API_BASE}/google-oauth"
-        headers = {}
+        headers = self._build_hmac_headers("")
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
@@ -325,7 +347,7 @@ class YouTubeOAuthService:
         email = creds.get("email")
 
         url = f"{BANGAI_API_BASE}/google-oauth"
-        headers = {}
+        headers = self._build_hmac_headers("")
         if token:
             headers["Authorization"] = f"Bearer {token}"
 

@@ -4,6 +4,8 @@ import json
 import time
 import glob
 import shutil
+import hmac
+import hashlib
 import subprocess
 from uuid import uuid4
 import modal
@@ -11,6 +13,46 @@ from fastapi import APIRouter, FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from loguru import logger
+
+
+def _bangai_hmac_secret() -> str:
+    return (
+        os.getenv("BANGAI_MODAL_HMAC_SECRET")
+        or os.getenv("MODAL_HMAC_SECRET")
+        or "bangai-modal-hmac-prod-9a8b7c6d5e4f3a2b1c0"
+    )
+
+
+def _sign_bangai_headers(payload_str: str = "") -> dict:
+    ts = str(int(time.time()))
+    sig = hmac.new(
+        _bangai_hmac_secret().encode("utf-8"),
+        f"{ts}.{payload_str}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return {"x-bangai-timestamp": ts, "x-bangai-signature": sig}
+
+
+def _verify_bangai_request_hmac(headers, payload_str: str = "") -> tuple[bool, str]:
+    normalized = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+    ts_str = normalized.get("x-bangai-timestamp", "")
+    sig_hex = normalized.get("x-bangai-signature", "")
+    if not ts_str or not sig_hex:
+        return False, "Missing BangAI HMAC headers"
+    try:
+        ts_val = int(float(ts_str))
+    except Exception:
+        return False, "Invalid HMAC timestamp"
+    if abs(int(time.time()) - ts_val) > 300:
+        return False, "Expired HMAC timestamp"
+    expected = hmac.new(
+        _bangai_hmac_secret().encode("utf-8"),
+        f"{ts_str}.{payload_str}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(sig_hex, expected):
+        return False, "Invalid BangAI HMAC signature"
+    return True, ""
 
 
 
@@ -174,12 +216,20 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
     utils.set_current_user_id(user_id)
     config.switch_user_config(user_id)
     
-    # Propagate task-level Bang API Credits flags to runtime config
-    if params_dict.get("use_bangai_credits") or params_dict.get("bang_api_credits"):
-        config.bangai_credits["use_bang_llm_credits"] = True
-        config.bangai_credits["use_bang_j2v_credits"] = True
-        config.bangai_credits["use_bang_voice_credits"] = True
-        config.bangai_credits["use_bang_material_credits"] = True
+    # Propagate task-level Bang API Credits flags to runtime config (explicitly clearing on BYOK runs)
+    is_bang = bool(params_dict.get("use_bangai_credits") or params_dict.get("bang_api_credits"))
+    config.bangai_credits["use_bang_llm_credits"] = (
+        bool(params_dict["use_bang_llm_credits"]) if "use_bang_llm_credits" in params_dict else is_bang
+    )
+    config.bangai_credits["use_bang_j2v_credits"] = (
+        bool(params_dict["use_bang_j2v_credits"]) if "use_bang_j2v_credits" in params_dict else is_bang
+    )
+    config.bangai_credits["use_bang_voice_credits"] = (
+        bool(params_dict["use_bang_voice_credits"]) if "use_bang_voice_credits" in params_dict else is_bang
+    )
+    config.bangai_credits["use_bang_material_credits"] = (
+        bool(params_dict["use_bang_material_credits"]) if "use_bang_material_credits" in params_dict else is_bang
+    )
     
     task_dir = utils.task_dir(task_id, create=True)
     utils.safe_makedirs(task_dir, exist_ok=True)
@@ -225,7 +275,12 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
         final_video = f"{task_dir}/final-1.mp4"
         if os.path.exists(final_video):
             logger.success(f"Modal Worker: Task {task_id} completed successfully")
-            final_dl_url = f"https://cmpunktg--bangai-stock-studio-serve.modal.run/api/bangai/download/{task_id}/final-1.mp4"
+            serve_base = str(
+                params_dict.get("serve_base_url")
+                or os.getenv("MODAL_SERVE_BASE_URL")
+                or "https://cmpunktg--bangai-stock-studio-serve.modal.run"
+            ).rstrip("/")
+            final_dl_url = f"{serve_base}/api/bangai/download/{task_id}/final-1.mp4"
             
             existing_st = {}
             if os.path.exists(state_file):
@@ -234,6 +289,18 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
                         existing_st = json.load(sf)
                 except Exception:
                     pass
+
+            # Probe rendered video duration in seconds for >90s billing settlement
+            measured_duration = None
+            try:
+                probe = subprocess.run(
+                    ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", final_video],
+                    capture_output=True, text=True, timeout=10
+                )
+                if probe.returncode == 0 and probe.stdout.strip():
+                    measured_duration = round(float(probe.stdout.strip()), 2)
+            except Exception:
+                pass
 
             task_state_payload = {
                 **existing_st,
@@ -245,6 +312,8 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
                 "video_url": f"/api/bangai/download/{task_id}/final-1.mp4",
                 "video_subject": params_dict.get("video_subject", "")
             }
+            if measured_duration:
+                task_state_payload["duration"] = measured_duration
             if isinstance(pipeline_res, dict) and pipeline_res.get("youtube_url"):
                 task_state_payload["youtube_url"] = pipeline_res["youtube_url"]
                 task_state_payload["youtube_channel_title"] = pipeline_res.get("youtube_channel_title", "")
@@ -259,7 +328,7 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
                     import requests
                     import re
                     import time
-                    yt_webhook = params_dict.get("youtube_webhook_url") or "https://cmpunktg33.app.n8n.cloud/webhook/viral-shorts-ai-youtube-upload"
+                    yt_webhook = params_dict.get("youtube_webhook_url") or "https://cmpunktg36.app.n8n.cloud/webhook/viral-shorts-ai-youtube-upload"
                     subj = params_dict.get("video_subject") or "Viral Stock Studio Short"
                     logger.info(f"Modal Worker: Auto-uploading video {task_id} ('{subj}') to YouTube via {yt_webhook}...")
                     yt_payload = {
@@ -323,9 +392,13 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
                                             break
                                     if yt_video_url:
                                         break
-                                    if not yt_video_url and items and poll_attempt >= 3 and items[0].get("id", {}).get("videoId"):
-                                        yt_video_url = f"https://youtube.com/shorts/{items[0]['id']['videoId']}"
-                                        break
+                                    subj_words = [w for w in subj.lower().split() if len(w) > 3]
+                                    if not yt_video_url and items and poll_attempt >= 3 and subj_words:
+                                        first_title = str(items[0].get("snippet", {}).get("title", "")).lower()
+                                        first_vid = items[0].get("id", {}).get("videoId")
+                                        if first_vid and any(w in first_title for w in subj_words):
+                                            yt_video_url = f"https://youtube.com/shorts/{first_vid}"
+                                            break
                             except Exception as q_err:
                                 logger.warning(f"YouTube search fallback attempt {poll_attempt + 1} error: {q_err}")
 
@@ -352,8 +425,12 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
                     "channelId": params_dict.get("user_youtube_channel_id", ""),
                     "userId": params_dict.get("user_id", "")
                 }
-                requests.post(netlify_cb, json=cb_payload, timeout=8)
-                logger.info(f"Modal Worker: Synced completion for {task_id} to BangAI backend.")
+                if measured_duration:
+                    cb_payload["duration"] = measured_duration
+                raw_cb = json.dumps(cb_payload, separators=(",", ":"))
+                cb_headers = {"Content-Type": "application/json", **_sign_bangai_headers(raw_cb)}
+                requests.post(netlify_cb, data=raw_cb, headers=cb_headers, timeout=8)
+                logger.info(f"Modal Worker: Synced completion for {task_id} to BangAI backend (duration={measured_duration}s).")
             except Exception as cbe:
                 logger.debug(f"Modal Worker: Netlify backend sync notice: {cbe}")
         else:
@@ -365,15 +442,46 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
                         existing_err = st.get("error") or ""
                 except Exception:
                     pass
+            fail_reason = existing_err or "Render completed but final video file not found"
             with open(state_file, "w", encoding="utf-8") as f:
-                json.dump({"state": -1, "status": "failed", "progress": 0, "task_id": task_id, "error": existing_err or "Render completed but final video file not found"}, f)
+                json.dump({"state": -1, "status": "failed", "progress": 0, "task_id": task_id, "error": fail_reason}, f)
             volume.commit()
+            try:
+                import requests
+                netlify_cb = "https://bangai.netlify.app/.netlify/functions/stock-studio-automation"
+                cb_payload = {
+                    "action": "task-completed",
+                    "taskId": task_id,
+                    "status": "failed",
+                    "error": fail_reason,
+                    "userId": params_dict.get("user_id", "")
+                }
+                raw_cb = json.dumps(cb_payload, separators=(",", ":"))
+                cb_headers = {"Content-Type": "application/json", **_sign_bangai_headers(raw_cb)}
+                requests.post(netlify_cb, data=raw_cb, headers=cb_headers, timeout=8)
+            except Exception:
+                pass
     except Exception as e:
         import traceback
         err_str = str(e)
         logger.exception(f"Modal Worker Error on {task_id}: {err_str}")
         with open(state_file, "w", encoding="utf-8") as f:
             json.dump({"state": "failed", "progress": 0, "task_id": task_id, "error": err_str, "trace": traceback.format_exc()}, f)
+        try:
+            import requests
+            netlify_cb = "https://bangai.netlify.app/.netlify/functions/stock-studio-automation"
+            cb_payload = {
+                "action": "task-completed",
+                "taskId": task_id,
+                "status": "failed",
+                "error": err_str[:300],
+                "userId": params_dict.get("user_id", "")
+            }
+            raw_cb = json.dumps(cb_payload, separators=(",", ":"))
+            cb_headers = {"Content-Type": "application/json", **_sign_bangai_headers(raw_cb)}
+            requests.post(netlify_cb, data=raw_cb, headers=cb_headers, timeout=8)
+        except Exception:
+            pass
     finally:
         if log_handler_id is not None:
             try:
@@ -399,12 +507,19 @@ def stock_studio_autopilot_cron():
         "https://bangai.netlify.app/.netlify/functions/stock-studio-automation",
         "https://bangai.netlify.app/.netlify/functions/template-automation",
     ]
+    cron_body = json.dumps({"action": "cron-runner"}, separators=(",", ":"))
+    cron_secret = os.getenv("SHORTSAI_WEBHOOK_SECRET", "s-vshorts-sec-9a8b7c6d5e4f3a2b1c0")
     for ep in endpoints:
         try:
+            headers = {
+                "Content-Type": "application/json",
+                "x-cron-secret": cron_secret,
+                **_sign_bangai_headers(cron_body),
+            }
             res = requests.post(
                 ep,
-                json={"action": "cron-runner"},
-                headers={"Content-Type": "application/json"},
+                data=cron_body,
+                headers=headers,
                 timeout=120
             )
             logger.info(f"Modal Autopilot Cron: {ep} returned HTTP {res.status_code}")
@@ -430,11 +545,22 @@ def serve():
     from app.asgi import app as fastapi_app
     
     bangai_router = APIRouter(prefix="/api/bangai")
+    modal_enforce_hmac = os.getenv("MODAL_ENFORCE_HMAC", "false").lower() == "true"
+
+    def _guard_modal_hmac(request: Request, raw_body: str = ""):
+        ok, reason = _verify_bangai_request_hmac(request.headers, raw_body)
+        if not ok:
+            if modal_enforce_hmac:
+                raise HTTPException(status_code=401, detail=f"Unauthorized: {reason}")
+            logger.debug(f"[Modal HMAC] Soft-warning ({request.url.path}): {reason}")
 
     @bangai_router.post("/system-keys")
     async def bangai_save_system_keys(request: Request):
         try:
-            body = await request.json()
+            raw_bytes = await request.body()
+            raw_str = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
+            _guard_modal_hmac(request, raw_str)
+            body = json.loads(raw_str) if raw_str else {}
             keys_data = body.get("keys", body)
             if not isinstance(keys_data, dict):
                 keys_data = {}
@@ -458,12 +584,15 @@ def serve():
                 logger.debug(f"key_rotator reload note: {re}")
             logger.success(f"Modal Cluster: Successfully synchronized system API keys ({len(keys_data)} pools & models)")
             return {"status": 200, "message": "System keys and models synchronized successfully", "pools": list(keys_data.keys())}
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Failed to synchronize system keys: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
     @bangai_router.get("/system-keys")
-    async def bangai_get_system_keys():
+    async def bangai_get_system_keys(request: Request):
+        _guard_modal_hmac(request, "")
         volume.reload()
         storage_path = "/root/storage/system_api_keys.json"
         if os.path.exists(storage_path):
@@ -479,7 +608,10 @@ def serve():
     
     @bangai_router.post("/generate")
     async def bangai_generate(request: Request):
-        body = await request.json()
+        raw_bytes = await request.body()
+        raw_str = raw_bytes.decode("utf-8", errors="replace") if raw_bytes else ""
+        _guard_modal_hmac(request, raw_str)
+        body = json.loads(raw_str) if raw_str else {}
         task_id = str(body.get("task_id") or uuid4()).strip()
         stop_at = str(body.get("stop_at") or "video").strip()
         
@@ -636,7 +768,7 @@ def serve():
                         "voice_name": params.get("voice_name", "Adam"),
                         "voice_speed": params.get("voice_speed", 1.1),
                         "script_engine": params.get("llm_provider", "gemini"),
-                        "script_model": params.get("llm_model", "gemini-3.5-flash"),
+                        "script_model": params.get("llm_model", "gemini-2.5-flash"),
                         "match_materials_to_script": bool(params.get("match_materials_to_script", True)),
                         "auto_timeline_sync": bool(params.get("auto_timeline_sync", True)),
                         "paragraph_number": params.get("paragraph_number", 2),
@@ -798,9 +930,10 @@ def serve():
         }
 
     @bangai_router.delete("/task/{task_id}")
-    async def bangai_delete_task(task_id: str):
+    async def bangai_delete_task(task_id: str, request: Request):
         import glob
         import shutil
+        _guard_modal_hmac(request, "")
         volume.reload()
         deleted = False
         storage_root = "/root/storage"
@@ -821,10 +954,12 @@ def serve():
         return {"status": 200, "deleted": deleted, "task_id": task_id}
 
     @bangai_router.post("/clear-cache")
-    async def bangai_clear_cache():
+    async def bangai_clear_cache(request: Request):
         import glob
         import shutil
         import time
+        raw_bytes = await request.body()
+        _guard_modal_hmac(request, raw_bytes.decode("utf-8", errors="replace") if raw_bytes else "")
         volume.reload()
         
         purged_failed = 0

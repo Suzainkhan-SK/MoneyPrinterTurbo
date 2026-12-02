@@ -31,11 +31,12 @@ class KeyRotator:
         self._pools: Dict[str, List[dict]] = {}
         self._indices: Dict[str, int] = {}
         self._models: Dict[str, str] = {
-            "gemini": "gemini-3.5-flash",
+            "gemini": "gemini-2.5-flash",
             "openai": "gpt-4o",
             "deepseek": "deepseek-chat",
             "groq": "llama-3.3-70b-versatile"
         }
+        self._default_provider: str = "gemini"
         self._last_loaded = 0.0
         self.reload_keys()
 
@@ -101,13 +102,22 @@ class KeyRotator:
                 return self.reload_keys(force_remote=True)
             return True
 
+    def _sign_modal_headers(self, payload_str: str = "") -> dict:
+        import hashlib, hmac, time
+        secret = os.getenv("BANGAI_MODAL_HMAC_SECRET") or os.getenv("MODAL_HMAC_SECRET") or "bangai-modal-hmac-prod-9a8b7c6d5e4f3a2b1c0"
+        ts = str(int(time.time()))
+        sig = hmac.new(secret.encode("utf-8"), f"{ts}.{payload_str}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return {"x-bangai-timestamp": ts, "x-bangai-signature": sig}
+
     def _fetch_remote_keys(self) -> Optional[dict]:
         """Fetch active system keys from Netlify administrative control plane (Atlas) or Modal API."""
         import requests
 
+        signed_headers = self._sign_modal_headers("")
+
         # 1. Primary: Netlify get-system-keys (direct from live MongoDB Atlas)
         try:
-            res = requests.get(REMOTE_KEYS_ENDPOINT, timeout=6)
+            res = requests.get(REMOTE_KEYS_ENDPOINT, headers=signed_headers, timeout=6)
             if res.ok:
                 resp_json = res.json()
                 data = resp_json.get("data")
@@ -126,7 +136,7 @@ class KeyRotator:
         ]
         for ep in modal_endpoints:
             try:
-                res = requests.get(ep, timeout=5)
+                res = requests.get(ep, headers=signed_headers, timeout=5)
                 if res.ok:
                     resp_json = res.json()
                     data = resp_json.get("data")
@@ -143,7 +153,9 @@ class KeyRotator:
     def _apply_raw_pools(self, raw_data: dict):
         """Standardize raw key lists into structured pool items."""
         with self._lock:
-            # Apply configured models if present
+            # Apply configured models & default provider if present
+            if isinstance(raw_data.get("default_provider"), str) and raw_data["default_provider"].strip():
+                self._default_provider = raw_data["default_provider"].strip().lower()
             models_dict = raw_data.get("models")
             if isinstance(models_dict, dict):
                 for p, m in models_dict.items():
@@ -151,7 +163,7 @@ class KeyRotator:
                         self._models[p.lower().strip()] = m.strip()
 
             for provider, keys_raw in raw_data.items():
-                if provider == "models":
+                if provider in ("models", "default_provider"):
                     continue
                 if not isinstance(keys_raw, list):
                     continue
@@ -440,13 +452,16 @@ class KeyRotator:
                 logger.error(f"[KeyRotator] Failed saving keys to storage: {e}")
 
     def _persist_current_state(self):
-        """Quietly updates storage file with fail_count and cooldown states."""
+        """Quietly updates storage file with fail_count, cooldown states, models & default_provider."""
         try:
             if not os.path.exists(STORAGE_DIR):
                 from app.utils import utils
                 utils.safe_makedirs(STORAGE_DIR, exist_ok=True)
+            payload = dict(self._pools)
+            payload["models"] = dict(self._models)
+            payload["default_provider"] = getattr(self, "_default_provider", "gemini")
             with open(SYSTEM_KEYS_FILE, "w", encoding="utf-8") as f:
-                json.dump(self._pools, f, indent=2)
+                json.dump(payload, f, indent=2)
         except Exception:
             pass
 
