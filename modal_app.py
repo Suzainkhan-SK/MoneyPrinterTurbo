@@ -266,7 +266,42 @@ def render_task_worker(task_id: str, params_dict: dict, stop_at: str = "video"):
         key_rotator.sync_to_runtime_config()
     except Exception as ke:
         logger.debug(f"Modal Worker key_rotator notice: {ke}")
-    
+
+    # 3. Resolve remote custom BGM / BYOM URL cleanly into validated local bgm_file
+    raw_bgm_url = str(params_dict.get("bgm_url") or params_dict.get("musicTrackUrl") or "").strip()
+    if raw_bgm_url and str(params_dict.get("bgm_type") or "") != "none":
+        try:
+            from urllib.parse import urlparse
+            import ipaddress
+            import urllib.request
+            from app.services import bgm as bgm_service
+
+            parsed = urlparse(raw_bgm_url)
+            host = (parsed.hostname or "").lower()
+            is_private = host in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
+            try:
+                ip_obj = ipaddress.ip_address(host)
+                if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+                    is_private = True
+            except ValueError:
+                pass
+
+            if parsed.scheme in ("http", "https") and host and not is_private:
+                dest_dir = bgm_service.uploaded_bgm_dir(create=True)
+                dest_path = os.path.join(dest_dir, f"byom_{task_id}.mp3")
+                req = urllib.request.Request(raw_bgm_url, headers={"User-Agent": "BangAI-StockStudio/2.0"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    audio_bytes = resp.read(31 * 1024 * 1024)
+                if audio_bytes:
+                    with open(dest_path, "wb") as bf:
+                        bf.write(audio_bytes)
+                    bgm_service._validate_audio(dest_path)
+                    params_dict["bgm_type"] = "custom"
+                    params_dict["bgm_file"] = dest_path
+                    logger.info(f"Modal Worker: Downloaded & verified BYOM BGM ({len(audio_bytes)} bytes) -> {dest_path}")
+        except Exception as bgm_err:
+            logger.warning(f"Modal Worker: Remote bgm_url download/validation skipped ({bgm_err}); using fallback BGM.")
+
     try:
         params = VideoParams(**params_dict)
         logger.info(f"Modal Worker: Processing task {task_id}")

@@ -132,6 +132,7 @@ class VideoParams(BaseModel):
     voice_rate: Optional[float] = 1.0
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
+    bgm_url: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2
     # 视频配乐供应商共用提示词，WebUI 新任务统一写入该字段。保留下面的
     # Sonilo 专用字段以兼容旧任务记录和现有 CLI 参数。
@@ -171,6 +172,7 @@ class SubtitleRequest(BaseModel):
     voice_rate: Optional[float] = 1.2
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
+    bgm_url: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2
     subtitle_position: Optional[str] = config.ui.get("subtitle_position", "bottom")
     subtitle_display_mode: SubtitleDisplayMode = _get_valid_ui_choice(
@@ -198,6 +200,7 @@ class AudioRequest(BaseModel):
     voice_rate: Optional[float] = 1.2
     bgm_type: Optional[str] = "random"
     bgm_file: Optional[str] = ""
+    bgm_url: Optional[str] = ""
     bgm_volume: Optional[float] = 0.2
     video_source: Optional[str] = "local"
 
